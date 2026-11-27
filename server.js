@@ -29,6 +29,11 @@ async function initialize() {
   const logger = require('./lib/logger');
   const recorder = require('./recorder');
   const go2rtcManager = require('./lib/go2rtc-manager');
+  const ffmpegManager = require('./lib/ffmpeg-manager');
+
+  // Clean up any orphaned go2rtc/FFmpeg processes left behind by a previous crash
+  go2rtcManager.cleanupOrphanProcesses();
+  ffmpegManager.cleanupOrphanProcesses();
 
   const server = http.createServer(app);
   // Ensure express-ws is tied to the actual http server for upgrade handling
@@ -124,6 +129,11 @@ function gracefulShutdown(signal) {
   const logger = require('./lib/logger');
   const recorder = require('./recorder');
   const go2rtcManager = require('./lib/go2rtc-manager');
+  const ffmpegManager = require('./lib/ffmpeg-manager');
+
+  // Clean up any orphaned go2rtc/FFmpeg processes left behind by a previous crash
+  go2rtcManager.cleanupOrphanProcesses();
+  ffmpegManager.cleanupOrphanProcesses();
 
   console.log(`\n[SERVER] Received ${signal}. Shutting down gracefully...`);
   logger.log('general', `[SERVER] Received ${signal}. Shutting down gracefully...`);
