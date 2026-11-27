@@ -26,6 +26,7 @@ test('Storage cleanup & batch DB deletion', async (t) => {
   const origStatfs = fsp.statfs;
 
   const savedConfig = {
+    DB_TYPE: config.DB_TYPE,
     STORAGE_STAT_CONCURRENCY: config.STORAGE_STAT_CONCURRENCY,
     STORAGE_CLEANUP_BUFFER_GB: config.STORAGE_CLEANUP_BUFFER_GB,
     STORAGE_MIN_FREE_GB: config.STORAGE_MIN_FREE_GB,
@@ -225,6 +226,7 @@ test('Storage cleanup & batch DB deletion', async (t) => {
 
   await t.test('database.deleteRecordingsByPaths batch deletes and respects storage_id filter', async () => {
     const testDbPath = path.join(tmpRoot, 'test-batch.db');
+    config.DB_TYPE = 'sqlite';
     process.env.DB_FILE = testDbPath;
     await database.close().catch(() => {});
     await database.init();
