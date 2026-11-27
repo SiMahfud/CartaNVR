@@ -10,6 +10,8 @@ const os = require('os');
 const config = require('../lib/config');
 const database = require('../lib/database');
 const storage = require('../lib/storage');
+const postProcessor = require('../lib/post-processor');
+const recorder = require('../recorder');
 
 async function createFileWithSizeAndTime(filePath, sizeBytes, mtimeDate) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
@@ -264,5 +266,48 @@ test('Storage cleanup & batch DB deletion', async (t) => {
     const remaining = await database.getRecordingsByCameraId(cam.id);
     assert.strictEqual(remaining.length, 1);
     assert.strictEqual(remaining[0].file_path, '/recordings/cam_1/b.mp4');
+  });
+
+  await t.test('recorder startDirWatcher ignores historical files and enqueues previous segment on new segment creation', async () => {
+    const watchDir = path.join(tmpRoot, 'watch-cam-1');
+    const historicalFile = path.join(watchDir, '2026-11-11_07-44-13.mp4');
+    await createFileWithSizeAndTime(historicalFile, 1024, new Date(Date.now() - 10 * 24 * 60 * 60 * 1000));
+
+    const enqueued = [];
+    const origEnqueue = postProcessor.enqueueRemuxJob;
+    postProcessor.enqueueRemuxJob = (filePath) => {
+      enqueued.push(filePath);
+    };
+
+    try {
+      recorder._startDirWatcher(watchDir);
+      // Give fs.watch a brief moment to attach
+      await new Promise(r => setTimeout(r, 100));
+
+      // Unlinking historical file should NOT enqueue anything
+      await fsp.unlink(historicalFile);
+      await new Promise(r => setTimeout(r, 100));
+      assert.strictEqual(enqueued.length, 0);
+
+      // Creating .tmp.mp4 should NOT trigger enqueue
+      const tmpFile = path.join(watchDir, '2026-11-27_13-00-00.faststart.tmp.mp4');
+      await fsp.writeFile(tmpFile, Buffer.alloc(100));
+      await new Promise(r => setTimeout(r, 100));
+      assert.strictEqual(enqueued.length, 0);
+
+      // Creating segment 1 then segment 2 should enqueue segment 1
+      const seg1 = path.join(watchDir, '2026-11-27_13-00-00.mp4');
+      const seg2 = path.join(watchDir, '2026-11-27_13-03-00.mp4');
+      await fsp.writeFile(seg1, Buffer.alloc(100));
+      await new Promise(r => setTimeout(r, 150));
+      await fsp.writeFile(seg2, Buffer.alloc(100));
+      await new Promise(r => setTimeout(r, 200));
+
+      assert.strictEqual(enqueued.length, 1);
+      assert.strictEqual(enqueued[0], seg1);
+    } finally {
+      postProcessor.enqueueRemuxJob = origEnqueue;
+      await recorder.stopAllRecordings();
+    }
   });
 });

@@ -7,64 +7,85 @@
  * semua layanan terkait perekaman.
  */
 
+const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
-const chokidar = require('chokidar');
 const database = require('./lib/database');
 const logger = require('./lib/logger');
-const { enqueueRemuxJob, stopAllPostProcessing } = require('./lib/post-processor.js');
+const postProcessor = require('./lib/post-processor.js');
 const { syncExistingFilesOnce, periodicSyncDbToDisk, cleanupStorage } = require('./lib/storage.js');
 const { startFFmpegForCamera, stopAllFFmpeg } = require('./lib/ffmpeg-manager.js');
 
 const {
   CLEANUP_INTERVAL_MS,
   PERIODIC_SYNC_MS,
-  POSTPROC_STABLE_MS,
 } = require('./lib/config');
 
 // State internal modul recorder
 const intervals = new Map();
 const activeWatchers = new Map();
 const lastFilePerDir = new Map();
+const MAX_SEEN_FILES_PER_DIR = 100;
 
 /**
- * Memulai watcher pada direktori spesifik untuk memantau file video baru.
- * Ketika sebuah file dianggap selesai ditulis, file tersebut akan dimasukkan ke antrian post-processing.
+ * Memulai watcher ringan (native fs.watch) pada direktori spesifik untuk memantau file video baru.
+ * Tidak melakukan scan/lstat file lama saat startup sehingga hemat RAM & I/O untuk storage skala TB.
+ * Ketika sebuah file baru dibuat oleh FFmpeg, file sebelumnya dianggap selesai ditulis dan masuk antrian post-processing.
  * @param {string} dirPath Path absolut ke direktori yang akan dipantau.
  */
 function startDirWatcher(dirPath) {
   if (activeWatchers.has(dirPath)) return;
 
   logger.log('recorder', `[WATCHER] Memulai watcher untuk direktori: ${dirPath}`);
-  const watcher = chokidar.watch(dirPath, {
-    persistent: true,
-    depth: 0,
-    ignoreInitial: true,
-    awaitWriteFinish: {
-      stabilityThreshold: POSTPROC_STABLE_MS,
-      pollInterval: 200
-    }
-  });
+  const seenFiles = new Set();
 
-  // Logika baru: event 'add' menandakan file SEBELUMNYA telah selesai.
-  watcher.on('add', (newFile) => {
-    const previousFile = lastFilePerDir.get(dirPath);
-    if (previousFile && previousFile !== newFile) {
-      // console.log(`[WATCHER] File ${path.basename(previousFile)} selesai. Masuk antrian proses.`);
-      enqueueRemuxJob(previousFile);
-    }
-    lastFilePerDir.set(dirPath, newFile);
-  });
+  let watcher;
+  try {
+    watcher = fs.watch(dirPath, { persistent: true }, (eventType, filename) => {
+      // Event 'rename' menandakan file baru dibuat (atau dihapus/direname)
+      if (eventType !== 'rename' || !filename) return;
+      if (!filename.endsWith('.mp4') || /\.tmp\.mp4$/i.test(filename)) return;
+
+      const newFile = path.join(dirPath, filename);
+      if (seenFiles.has(newFile)) return;
+      seenFiles.add(newFile);
+
+      fsp.stat(newFile).then((stats) => {
+        if (!stats.isFile()) {
+          seenFiles.delete(newFile);
+          return;
+        }
+
+        // Batasi ukuran Set agar memori tetap kecil permanen
+        if (seenFiles.size > MAX_SEEN_FILES_PER_DIR) {
+          const oldest = seenFiles.values().next().value;
+          if (oldest && oldest !== newFile) {
+            seenFiles.delete(oldest);
+          }
+        }
+
+        const previousFile = lastFilePerDir.get(dirPath);
+        if (previousFile && previousFile !== newFile) {
+          postProcessor.enqueueRemuxJob(previousFile);
+        }
+        lastFilePerDir.set(dirPath, newFile);
+      }).catch(() => {
+        // File sudah dihapus (mis. unlink oleh cleanupStorage) atau tidak dapat diakses
+        seenFiles.delete(newFile);
+      });
+    });
+  } catch (e) {
+    console.error('[WATCHER] Gagal memulai watcher:', dirPath, e.message);
+    return;
+  }
 
   watcher.on('error', (e) => {
     console.error('[WATCHER] Error:', dirPath, e.message);
-
-    // Jika watcher rusak (ENOSPC/EMFILE), hapus dari Map agar bisa di-recreate
-    // pada siklus FFmpeg restart berikutnya.
-    if (e.code === 'ENOSPC' || e.code === 'EMFILE') {
-      logger.log('recorder', `[WATCHER] Watcher untuk ${dirPath} rusak (${e.code}). Menghapus agar bisa di-recreate.`);
-      watcher.close().catch(() => {});
+    try {
+      watcher.close();
+    } catch {}
+    if (activeWatchers.get(dirPath) === watcher) {
       activeWatchers.delete(dirPath);
-      // lastFilePerDir dipertahankan agar tidak kehilangan tracking file terakhir
     }
   });
 
@@ -116,7 +137,7 @@ async function stopAllRecordings() {
   // 1. Hentikan semua watcher
   for (const [dir, watcher] of activeWatchers.entries()) {
     try {
-      await watcher.close();
+      watcher.close();
     } catch (e) {
       console.error(`[WATCHER] Gagal menutup watcher untuk ${dir}:`, e.message);
     }
@@ -134,7 +155,7 @@ async function stopAllRecordings() {
   await stopAllFFmpeg();
 
   // 4. Hentikan semua proses Post-Processing
-  stopAllPostProcessing();
+  postProcessor.stopAllPostProcessing();
 
   logger.log('recorder', '[RECORDER] Semua layanan telah dihentikan.');
 }
@@ -167,7 +188,7 @@ async function stopRecordingForCamera(cameraId, storagePath) {
     const watcher = activeWatchers.get(dirPath);
     if (watcher) {
       try {
-        await watcher.close();
+        watcher.close();
         activeWatchers.delete(dirPath);
         lastFilePerDir.delete(dirPath);
         logger.log('recorder', `[WATCHER] Watcher untuk ${dirPath} dihentikan.`);
@@ -183,4 +204,5 @@ module.exports = {
   stopAllRecordings,
   startRecordingForCamera,
   stopRecordingForCamera,
+  _startDirWatcher: startDirWatcher,
 };

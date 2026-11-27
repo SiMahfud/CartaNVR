@@ -53,6 +53,15 @@ function proxyToGo2rtc(req, res, targetPath) {
         proxyRes.pipe(res);
     });
 
+    const cleanupUpstream = () => {
+        if (!proxyReq.destroyed) {
+            proxyReq.destroy();
+        }
+    };
+
+    res.on('close', cleanupUpstream);
+    req.on('aborted', cleanupUpstream);
+
     proxyReq.on('timeout', () => {
         proxyReq.destroy();
         if (!res.headersSent) {
